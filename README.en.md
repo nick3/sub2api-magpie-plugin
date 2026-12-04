@@ -44,7 +44,7 @@ This sets the **provider picture**. Magpie's marketplace/installed plugin card u
 
 ## Advanced Headers and Separate Sites
 
-Add `headers` in Magpie's plugin options editor only when needed. A minimal configuration with advanced headers is `{"baseUrl":"https://api.example.com","headers":{"User-Agent":"my-client","X-Client":"magpie"}}`. These headers apply to usage, model discovery and actual inference requests. They do not add any ordinary sign-in prompts.
+Add `headers` in Magpie's plugin options editor only when needed. A minimal configuration with advanced headers is `{"baseUrl":"https://api.example.com","headers":{"User-Agent":"my-client","X-Client":"magpie"}}`. These headers apply to API-key usage, model discovery, and inference. The Codex account quota query has its own authentication setting.
 
 When Codex and Claude need different client identity headers, use `protocolHeaders`.
 `codex` aliases `responses`, and `claude` aliases `anthropic`; these headers are attached only
@@ -126,14 +126,47 @@ Site IDs must start with a lowercase letter or digit, contain only lowercase let
 
 - `GET /v1/models`: models available to this key's group. Auto mode uses Messages for Claude, Responses for OpenAI model names, native Gemini for Gemini names, and Chat Completions for domestic/other compatible models. Namespaced model IDs are recognized as well.
 - `GET /backend-api/codex/models`: optional reasoning levels, queried only for catalogs containing Responses models, with a separate 15-second timeout. Existing levels or model-name-based defaults are retained on non-401 failures; a 401 still requires sign-in recovery.
-- `GET /v1/usage`: subscription day/week/month windows and expiry, key quota/rate-limit windows, or wallet balance.
+- `GET /v1/usage` reports subscription day/week/month windows and expiry, key quota and rate-limit windows, or wallet balance. A configured site can show [Codex account quotas](#codex-account-quota).
 - Usage-window exhaustion participates in Magpie routing. Wallet balance is displayed only, without a routing window.
 - Only the current key's group is visible, not all user subscriptions or purchasable plans.
 - Reset times come from the server; weekly start + 7 days is a fallback, but daily/monthly reset times are not guessed.
-- HTTP 401 marks sign-in as expired. Model-list failures propagate rather than returning host defaults, another key's models or a stale catalog as a successful refresh.
+- HTTP 401 on a query that uses the ordinary API key marks that key's sign-in as expired. Model-list failures propagate rather than returning host defaults, another key's models or a stale catalog as a successful refresh.
 - Model response status, streaming bodies and cancellation signals are preserved.
 
 The inherited compatibility target is Sub2API >= 0.2.14. No live site or server-version matrix has been validated for this local extension. Endpoint availability still depends on the site and key's group. Support covers four conversational protocols, not every vendor's private web login, realtime audio/video, images, embeddings or batch APIs.
+
+## Codex account quota
+
+One `sites[]` entry can show all Codex accounts within a restricted key's scope. The plugin discovers `openai` / `oauth` accounts across all pages and reads each account's quota. Sub2API enforces the key's group, platform, and account type rules.
+
+Account discovery and quota reads share a 17-second deadline. When the deadline is reached, the result identifies accounts whose quotas were unavailable, and the next refresh gives unfinished accounts priority.
+
+1. Under **System settings → Security** in Sub2API, create a restricted admin key. Select `accounts.read` and `openai.quota.read` in the same resource rule and choose the target groups, the `openai` platform, and the `oauth` type. Enable all groups if you also want to cover future groups. Include ungrouped accounts explicitly if needed. See the [Sub2API admin key documentation](https://github.com/Wei-Shaw/sub2api/blob/main/docs/admin-api-keys.md).
+2. Set `SUB2API_CODEX_QUOTA_KEY` in the running Magpie process's environment and add `adminUsage` to the existing site configuration. Remove `accountId` and `label` from an existing single-account configuration to enable discovery. You can use `adminUsage.apiKey` in place of `apiKeyEnv`. Anyone with access to the plugin options can read an inline key.
+
+```json
+{
+  "sites": [
+    {
+      "id": "sub2api-codex",
+      "name": "Sub2API Codex",
+      "url": "https://api.example.com",
+      "adminUsage": {
+        "apiKeyEnv": "SUB2API_CODEX_QUOTA_KEY"
+      }
+    }
+  ]
+}
+```
+
+3. Turn on **Subscription accounts** under **Settings → Privacy** in Magpie. Sign in to the site with its ordinary Sub2API API key and refresh its card under **Usage → Overview**. Select the remaining-quota view. Compare each account's windows, reset times, credits, and reset cards with Sub2API using the account name and `#ID`. Common email formats and mainland Chinese mobile numbers in names are masked. A failed reading shows a status beside that account's name.
+
+- For the default pooled `sub2api` provider, set `url` and `adminUsage` at the top level of the plugin options. Quota monitoring applies to sign-ins matching that URL and reuses their provider ID and API keys.
+- Magpie provides one native usage card per saved sign-in. The card lists quota windows by Codex account and builds trends from successful readings. Separate collapsible account cards need host support for multiple quota cards per sign-in.
+- The plugin sends the restricted `x-api-key` only to `GET /api/v1/admin/accounts` and `GET /api/v1/admin/openai/accounts/{id}/quota` at the configured site, including its deployment prefix. Use a trusted HTTPS address in production. Model discovery and inference use the ordinary API key.
+- These are display-only quota windows. Sub2API chooses the upstream account and manages reset cards and credit spending. Whole-window capacity estimates require usage attributed to each account.
+- Keep `adminUsage.accountId` and the optional `label` for single-account mode, which requires only `openai.quota.read`. Other sign-ins use `/v1/usage` for API key quotas.
+- For HTTP 401, check the restricted key and allowed source IPs. For a 403 on the account list, check `accounts.read`. For a 403 on an individual quota, check `openai.quota.read`. Both permissions must cover the target groups. For a 404, check the deployment prefix and Sub2API version.
 
 ## Protocol Selection and Custom Base Paths
 
@@ -148,7 +181,7 @@ Vendor categories are not wire protocols. No manual selection is required in nor
 
 Override misleading model names with `modelProtocols`, a map of exact full model IDs to protocol names. Rules merge global < site < account and override the default protocol. For example, use `{"modelProtocols":{"gpt-legacy":"chat-completions","custom-alias":"anthropic"}}`. Domestic models can use Anthropic format when the site requires it; Gemini can use Chat Completions when that is the endpoint your site exposes.
 
-Set `apiPaths` to override the base path for each protocol, e.g. `{"apiPaths":{"anthropic":"/antigravity/v1","gemini":"/antigravity/v1beta"}}`. Paths are relative to the Sub2API site root, may include a deployment prefix, and must not contain the final operation (`messages`, `responses`, etc.), an external origin, traversal or query string. `/` means the site root. Management endpoints remain `/v1/models` and `/v1/usage` under that root.
+Set `apiPaths` to override the base path for each protocol, e.g. `{"apiPaths":{"anthropic":"/antigravity/v1","gemini":"/antigravity/v1beta"}}`. Paths are relative to the Sub2API site root, may include a deployment prefix, and must not contain the final operation (`messages`, `responses`, etc.), an external origin, traversal or query string. `/` means the site root. `apiPaths` applies to inference. Usage and model discovery use endpoints under the site root.
 
 The loader's base URL overrides per-model URLs in Magpie; the account fetch function therefore resolves the operation's protocol and selects the final path, including native Gemini `/v1beta/`. Only the account origin and configured API paths are allowed. Anthropic gets the selected account's `x-api-key` and a default `anthropic-version` when absent. Gemini gets `x-goog-api-key`, and caller-provided query-string `key` values are removed. These settings are also available in account metadata as `protocol`, `modelProtocols` and `apiPaths`; reload the account and model list after changing them.
 
@@ -288,7 +321,7 @@ Management queries have bounded bodies, timeouts and same-account concurrent req
 - TTLs are milliseconds, up to one hour. Set a TTL to `0` to disable completed-result caching while still coalescing in-flight queries. Reusing a successful result within its TTL is not stale fallback after failure. The query cache holds at most 128 entries, evicting earlier entries when full.
 - Query and reasoning timeouts accept 1-60000 milliseconds. JSON size accepts 1 byte to 64 MiB, default 4 MiB, checking both declared and actually read sizes.
 - Only catalogs containing Responses models query the Codex manifest, with a separate 15-second budget by default so slower sites do not lose reported reasoning levels and Fast capabilities. Non-401 failed probes are cached for 30 seconds; known reasoning levels survive. Account icon discovery does not delay model discovery.
-- A current model refresh or independent usage query returning HTTP 401 marks that account expired; other keys are unaffected. A usage 401 observed after model success still applies. Each ordinary catalog error blocks inference for 30 seconds and cache hits do not extend it; superseded model results cannot restore obsolete errors. A 401 clears that credential scope's query cache. Other required-query failures are not success-cached. Neither management queries nor billable inference requests automatically retry.
+- An HTTP 401 while refreshing models or querying `/v1/usage` marks the ordinary API key's sign-in as expired and clears its query cache. A usage 401 observed after model success still applies. Each ordinary catalog error blocks inference for 30 seconds and cache hits do not extend it; superseded model results cannot restore obsolete errors. Other required-query failures are not success-cached. Queries and inference requests do not automatically retry.
 - Query and allowance messages are written in Chinese and distinguish three failure kinds: the site cannot be reached (check the address, proxy and network), the request times out (check the network or raise `query.timeoutMs`), and other errors (HTTP status codes, non-JSON responses, oversized responses, invalid model catalogs or pagination). Magpie's allowance cards show these messages directly; diagnostic event names and `reason` values stay fixed in English and do not follow the message language.
 - `diagnostics: true` emits fixed event names, protocols, timings, counts, cache hits and HTTP status codes. Logs contain no account/model names, site URLs, bodies or header values. Management errors do not echo upstream bodies, which might reflect credentials.
 
