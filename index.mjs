@@ -5,9 +5,7 @@
 // week and month, the key's own quota and rate limits, or the wallet's
 // balance), as the gateway's GET /v1/usage has it.
 //
-// Only upstream sub2api's public endpoints are asked (/v1/models,
-// /backend-api/codex/models, /v1/usage), so any sub2api site from 0.2.14
-// on works. Two ways to have sites, both at once if you like:
+// Two ways to have sites, both at once if you like:
 //   - the "sub2api" provider: each sign-in is one account, its own site and
 //     its own key, so keys on several sites (or several keys on one) pool
 //     under the one provider, and magpie routes across them;
@@ -66,6 +64,9 @@ const PROTOCOL_IDENTITY_HEADERS = {
 }
 const TIMEOUT = 15_000
 const CATALOG_ERROR_TTL = 30_000
+const ADMIN_PAGE_SIZE = 100
+const ADMIN_QUOTA_CONCURRENCY = 4
+const ADMIN_BATCH_TIMEOUT = 17_000
 const METADATA_BODY_MAX = 1 << 20
 const METADATA_HEADERS_MAX = 8 << 10
 const ICON_TIMEOUT = 3_000
@@ -1054,8 +1055,10 @@ async function named(client, id, auth, base) {
   } catch {}
 }
 
+class QueryError extends Error {}
+
 function queryError(message, status, kind) {
-  const error = new Error(message)
+  const error = new QueryError(message)
   error.status = status
   error.kind = kind
   if (status === 401) error.signIn = "expired"
@@ -1091,12 +1094,14 @@ async function responseBytes(res, limit, signal) {
   }
 }
 
-async function get(base, path, key, extra = {}, settings = QUERY_DEFAULTS, timeout = settings.timeoutMs) {
-  const signal = AbortSignal.timeout(timeout)
+async function getJSON(url, headers, settings, timeout = settings.timeoutMs, deadline) {
+  const timeoutSignal = AbortSignal.timeout(timeout)
+  const signal = deadline ? AbortSignal.any([timeoutSignal, deadline]) : timeoutSignal
   let res
   try {
-    res = await fetch(base + path, {
-      headers: { accept: "application/json", ...extra, authorization: `Bearer ${key}` },
+    signal.throwIfAborted()
+    res = await fetch(url, {
+      headers,
       signal,
       redirect: "error",
     })
@@ -1133,7 +1138,8 @@ function queries(onExpired) {
     }
     const entry = { pending: true, expires: 0 }
     const started = Date.now()
-    entry.promise = get(base, path, key, extra, settings, operation === "efforts" ? settings.effortsTimeoutMs : settings.timeoutMs)
+    const headers = { accept: "application/json", ...extra, authorization: `Bearer ${key}` }
+    entry.promise = getJSON(base + path, headers, settings, operation === "efforts" ? settings.effortsTimeoutMs : settings.timeoutMs)
       .then((value) => {
         if (operation === "models" && !Array.isArray(value?.data)) throw queryError("模型目录格式无效", undefined, "catalog")
         entry.pending = false
@@ -1383,15 +1389,184 @@ function fromUsage(u) {
   return { plan, error: "该密钥的分组没有有效订阅", windows: [] }
 }
 
-async function usage(client, id, auth, base, extra, query, settings, report) {
-  if (auth?.type !== "api" || !auth.key) return { error: "未登录" }
-  if (!base) return { error: "该密钥没有保存 Sub2API 地址，请重新登录" }
-  await named(client, id, auth, base)
-  const user = label(auth, base)
+function validEpochSeconds(seconds) {
+  return Number.isSafeInteger(seconds) && seconds > 0 && seconds < Date.UTC(10000, 0, 1) / 1000
+}
+
+function resetCardExpiry(value) {
+  if (typeof value !== "string" || !/^\d{4}-\d{2}-\d{2}T(?:[01]\d|2[0-3]):\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/i.test(value)) return
+  const time = Date.parse(value)
+  if (!Number.isFinite(time)) return
+  const day = value.slice(0, 10)
+  if (new Date(day + "T00:00:00Z").toISOString().slice(0, 10) !== day) return
+  return new Date(time).toISOString()
+}
+
+function fromAdminQuota(body) {
+  if (body?.code !== 0 || !body.data || typeof body.data !== "object" || Array.isArray(body.data)) {
+    throw queryError("无效的 Codex 配额响应", undefined, "quota")
+  }
+  const data = body.data
+  const windows = []
+  const fetched = validEpochSeconds(data.fetched_at) ? data.fetched_at : Math.floor(Date.now() / 1000)
+  for (const window of [data.rate_limit?.primary_window, data.rate_limit?.secondary_window]) {
+    const span = window?.limit_window_seconds
+    const name = span === 5 * HOUR ? "5 hours" : span === 7 * DAY ? "7 days" : undefined
+    if (!name || !Number.isFinite(window.used_percent) || window.used_percent < 0) continue
+    let at = window.reset_at
+    if (!validEpochSeconds(at) && Number.isSafeInteger(window.reset_after_seconds) && window.reset_after_seconds >= 0) {
+      at = fetched + window.reset_after_seconds
+    }
+    const reset = validEpochSeconds(at) ? { resetsAt: new Date(at * 1000).toISOString() } : {}
+    windows.push({ name, span, used: window.used_percent, ...reset, aside: true })
+  }
+  windows.sort((left, right) => left.span - right.span)
+  const balance = data.credits?.balance
+  if (data.credits?.unlimited === true) windows.push({ name: "Credits", display: "Unlimited", aside: true })
+  else if (typeof balance === "string" && /^\d+(?:\.\d+)?$/.test(balance) && Number.isFinite(Number(balance))) {
+    windows.push({ name: "Credits", balance: Number(balance), unit: "credits", aside: true })
+  }
+  const cards = data.rate_limit_reset_credits
+  const count = cards?.available_count
+  if (Number.isSafeInteger(count) && count >= 0) {
+    const resets = { count }
+    if (count && Array.isArray(cards.credits)) {
+      const times = cards.credits.map((card) => resetCardExpiry(card?.expires_at)).filter(Boolean).sort().slice(0, count)
+      if (times.length) {
+        resets.until = times[0]
+        resets.each = times.map((until) => ({ until }))
+      }
+    }
+    if (!windows.length) windows.push({ name: "Codex", display: count ? "No allowance reported" : "0 resets", aside: true })
+    return { windows, resets }
+  }
+  if (!windows.length) throw queryError("该账号未返回 Codex 配额数据", undefined, "quota")
+  return { windows }
+}
+
+function adminTarget(value) {
+  const invalid = { error: "站点 adminUsage 配置无效，请检查账号 ID、标签及密钥设置" }
+  if (!value || typeof value !== "object" || Array.isArray(value) ||
+      Object.keys(value).some((key) => !["accountId", "label", "apiKey", "apiKeyEnv"].includes(key))) return invalid
+  const { accountId, label, apiKey, apiKeyEnv } = value
+  if (Object.hasOwn(value, "accountId") && (!Number.isSafeInteger(accountId) || accountId <= 0)) return invalid
+  if (label !== undefined && (!accountId || typeof label !== "string" || !label.trim() || label.trim().length > 80 || /[\x00-\x1f\x7f]/.test(label))) return invalid
+  const plan = accountId ? "Codex · " + (label?.trim() ?? "#" + accountId) : "Codex"
+  if (Object.hasOwn(value, "apiKey") === Object.hasOwn(value, "apiKeyEnv")) return invalid
+  if (Object.hasOwn(value, "apiKeyEnv") && (typeof apiKeyEnv !== "string" || !/^[A-Za-z_][A-Za-z0-9_]*$/.test(apiKeyEnv))) return invalid
+  const key = apiKeyEnv ? process.env[apiKeyEnv] : apiKey
+  if (typeof key !== "string" || key.length > 512 || !/^adm_sc_[A-Za-z0-9_-]+$/.test(key)) {
+    return { plan, error: "Codex 配额需要有效的受限管理员密钥，请检查 adminUsage 或 Magpie 进程的环境变量" }
+  }
+  return { accountId, plan, key }
+}
+
+function adminQuotaError(error, discovery = false) {
+  const endpoint = discovery ? "Codex 账号列表接口" : "Codex 配额接口"
+  if (!(error instanceof QueryError)) {
+    if (error?.name === "TimeoutError" || error?.name === "AbortError") return endpoint + "请求超时"
+    return endpoint + "读取失败"
+  }
+  const advice = {
+    401: "，请检查受限管理员密钥",
+    403: discovery ? "，请检查账号范围及 accounts.read 权限" : "，请检查账号范围及 openai.quota.read 权限",
+    404: discovery ? "，请检查站点地址和接口版本" : "，请检查账号 ID 和接口版本",
+    429: "，请稍后重试",
+  }
+  if (error.kind === "http") return `${endpoint}返回 HTTP ${error.status}` + (advice[error.status] ?? "")
+  return error.message
+}
+
+async function discoverCodexAccounts(getAdmin, deadline) {
+  const accounts = new Map()
+  for (let page = 1; ; page++) {
+    const params = new URLSearchParams({ platform: "openai", type: "oauth", page, page_size: ADMIN_PAGE_SIZE })
+    const body = await getAdmin(`/accounts?${params}`, deadline)
+    const data = body?.data
+    if (body?.code !== 0 || !Array.isArray(data?.items) || data.items.length > ADMIN_PAGE_SIZE ||
+        data.page !== page || !Number.isSafeInteger(data.pages) || data.pages < 1) {
+      throw queryError("无效的 Codex 账号列表响应", undefined, "discovery")
+    }
+    for (const entry of data.items) {
+      if (entry?.platform !== "openai" || entry.type !== "oauth" || !Number.isSafeInteger(entry.id) || entry.id <= 0) continue
+      if (!accounts.has(entry.id)) accounts.set(entry.id, entry.name)
+    }
+    if (page >= data.pages) break
+  }
+  return [...accounts].sort(([left], [right]) => left - right)
+}
+
+function adminAccountName(accountId, name) {
+  const id = `#${accountId}`
+  if (typeof name !== "string" || /adm_sc_|[\p{Cc}\p{Cf}]/u.test(name)) return id
+  const label = name.trim()
+    .replace(/([\p{L}\p{N}])[\p{L}\p{N}._+%'-]*@[\p{L}\p{N}.-]+\.[\p{L}\p{N}]+/gu, "$1***@***")
+    .replace(/(?<!\d)(1[3-9]\d)\d{4}(\d{4})(?!\d)/g, "$1****$2")
+    .slice(0, 60).trimEnd()
+  return label && label !== id ? `${label} (${id})` : id
+}
+
+const adminQuotaPath = (accountId) => `/openai/accounts/${accountId}/quota`
+
+async function readCodexAccounts(getAdmin) {
+  const deadline = AbortSignal.timeout(ADMIN_BATCH_TIMEOUT)
+  let accounts
   try {
-    return { user, ...fromUsage(await query(base, "/v1/usage", auth.key, extra, settings, report, "usage")) }
-  } catch (e) {
-    return { user, error: String(e?.message ?? e), windows: [], ...(e?.signIn ? { signIn: e.signIn } : {}) }
+    accounts = await discoverCodexAccounts(getAdmin, deadline)
+  } catch (error) {
+    const status = error instanceof QueryError ? error.status : undefined
+    throw queryError(adminQuotaError(error, true), status, "discovery")
+  }
+  if (!accounts.length) throw queryError("受限密钥的范围内没有可读取的 Codex 账号", undefined, "discovery")
+  const rows = new Array(accounts.length)
+  let next = 0
+  const readAccount = async () => {
+    while (next < accounts.length) {
+      const index = next++
+      const [accountId, name] = accounts[index]
+      const pool = adminAccountName(accountId, name)
+      try {
+        const { windows, resets } = fromAdminQuota(await getAdmin(adminQuotaPath(accountId), deadline))
+        rows[index] = windows.filter((window) => window.name !== "Codex").map((window) => ({ ...window, pool }))
+        if (resets) {
+          const expiring = resets.each?.filter((card) => card.until === resets.until).length ?? 0
+          rows[index].push({ pool, name: "Resets", display: String(resets.count), aside: true,
+            ...(expiring > 0 ? { runsOutAt: resets.until, runsOut: expiring } : {}),
+          })
+        }
+      } catch (error) {
+        rows[index] = [{ pool, name: "Status", display: adminQuotaError(error), aside: true }]
+      }
+    }
+  }
+  await Promise.all(Array.from({ length: Math.min(ADMIN_QUOTA_CONCURRENCY, accounts.length) }, readAccount))
+  return { windows: rows.flat() }
+}
+
+function siteQuotaReader(site, settings, report) {
+  if (!site || !Object.hasOwn(site, "adminUsage")) return
+  const { accountId, plan = "Codex", key, error } = adminTarget(site.adminUsage)
+  if (error) return () => ({ plan, error, windows: [] })
+  if (/[?#]/.test(site.base)) return () => ({ plan, error: "Codex 配额站点地址不能包含查询参数或片段", windows: [] })
+  const endpoint = new URL(site.base)
+  endpoint.pathname = endpoint.pathname.replace(/\/+$/, "") + "/api/v1/admin"
+  const headers = { accept: "application/json", "x-api-key": key }
+  const getAdmin = (route, deadline) => getJSON(endpoint.href + route, headers, settings, settings.timeoutMs, deadline)
+  let cached, expires = 0
+  return () => {
+    if (cached && expires > Date.now()) return cached
+    expires = Infinity
+    cached = (accountId ? getAdmin(adminQuotaPath(accountId)).then(fromAdminQuota) : readCodexAccounts(getAdmin))
+      .then((quota) => {
+        expires = Date.now() + settings.usageTtlMs
+        report("query.complete", { operation: "adminUsage" })
+        return { plan, ...quota }
+      }).catch((error) => {
+        cached = undefined
+        report("query.failed", { operation: "adminUsage", status: error instanceof QueryError ? error.status ?? 0 : 0 })
+        return { plan, error: adminQuotaError(error), windows: [] }
+      })
+    return cached
   }
 }
 
@@ -1477,7 +1652,7 @@ function hooks(client, id, site, options) {
   const settings = pluginSettings(options, site)
   const queryFor = (auth) => querySettings({ query: settings.query }, auth?.metadata)
   const modelsFor = (auth) => validatePrices(modelSettings(settings.models, auth?.metadata))
-  diagnostics(options, site)
+  const adminQuota = siteQuotaReader(site, settings.query, diagnostics(options, site))
   const reportFor = (auth) => diagnostics(options, site, auth?.metadata)
   // Validate even overridden layers, so invalid config cannot silently drop a header.
   const headersOf = (auth) => mergedHeaders(settings.headers, auth?.metadata?.headers)
@@ -1567,10 +1742,18 @@ function hooks(client, id, site, options) {
     // magpie's: the plan and how much of it is used
     async usage(getAuth) {
       const auth = await getAuth()
+      if (auth?.type !== "api" || !auth.key) return { error: "未登录" }
+      let user
       try {
-        return await usage(client, id, auth, baseOf(auth), headersOf(auth), query, queryFor(auth), reportFor(auth))
-      } catch (e) {
-        return { error: e.message, windows: [] }
+        const base = baseOf(auth)
+        if (!base) return { error: "该密钥没有保存 Sub2API 地址，请重新登录" }
+        await named(client, id, auth, base)
+        user = label(auth, base)
+        if (adminQuota) return { user, signIn: "kept", ...await adminQuota() }
+        const result = await query(base, "/v1/usage", auth.key, headersOf(auth), queryFor(auth), reportFor(auth), "usage")
+        return { user, ...fromUsage(result) }
+      } catch (error) {
+        return { user, error: error.message, windows: [], ...(error.signIn ? { signIn: error.signIn } : {}) }
       }
     },
   }

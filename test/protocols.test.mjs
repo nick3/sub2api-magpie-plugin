@@ -10,7 +10,7 @@ function catalog(t, ids) {
   t.mock.method(globalThis, "fetch", async (url) => json(String(url).includes("backend-api") ? {} : { data: ids.map((id) => ({ id })) }))
 }
 
-test("the four vendor-category examples are loadable and require no embedded keys", async () => {
+test("the example sites are loadable and contain no embedded keys", async () => {
   const options = JSON.parse(await readFile(new URL("../examples/options.json", import.meta.url), "utf8"))
   const plugins = await import("../index.mjs")
   for (let i = 0; i < options.sites.length; i++) {
@@ -18,8 +18,9 @@ test("the four vendor-category examples are loadable and require no embedded key
     const plugin = await plugins[`Sub2apiSite${i + 1}`]({}, options)
     assert.equal(plugin.provider.id, site.id)
     assert.equal(Object.hasOwn(site, "apiKey"), false)
+    if (site.adminUsage) assert.equal(Object.hasOwn(site.adminUsage, "apiKey"), false)
     const loader = await plugin.auth.loader(async () => account())
-    assert.equal(loader.baseURL, site.baseURL + "/v1")
+    assert.equal(loader.baseURL, (site.url ?? site.baseURL) + "/v1")
   }
 })
 

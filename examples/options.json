@@ -41,6 +41,14 @@
         "my-gemini-alias": "gemini",
         "my-domestic-alias": "chat-completions"
       }
+    },
+    {
+      "id": "sub2api-codex",
+      "name": "Sub2API Codex",
+      "url": "https://api.example.com",
+      "adminUsage": {
+        "apiKeyEnv": "SUB2API_CODEX_QUOTA_KEY"
+      }
     }
   ],
   "diagnostics": false,
