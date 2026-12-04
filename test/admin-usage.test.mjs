@@ -404,3 +404,29 @@ test("auto-discovery rejects a repeated or invalid page without requesting guess
   assert.ok(result.error)
   assert.deepEqual(paths, [["/prefix" + listPath, "1"], ["/prefix" + listPath, "2"]])
 })
+
+test("the existing pooled provider can monitor its explicitly configured site without sharing the scoped key", async (context) => {
+  const adminCalls = []
+  const ordinaryCalls = []
+  context.mock.method(globalThis, "fetch", async (input, init) => {
+    const url = new URL(input)
+    const headers = new Headers(init.headers)
+    if (headers.get("x-api-key") === scopedKey) {
+      adminCalls.push(url.href)
+      if (url.pathname.endsWith(listPath)) return pageOf(1, 1, [openAIAccount(42, "")])
+      return response({ credits: { balance: "4" } })
+    }
+    ordinaryCalls.push([url.href, headers.get("authorization")])
+    return Response.json({ balance: 9 })
+  })
+  const plugin = await Sub2apiPlugin({}, { url: base, adminUsage: autoTarget })
+  const targetLogin = { ...account, metadata: { baseURL: base + "/v1/" } }
+  const otherLogin = { ...account, metadata: { baseURL: "https://unrelated.example/prefix" } }
+  const otherPathLogin = { ...account, metadata: { baseURL: base + "-other" } }
+  assert.equal(plugin.provider.id, "sub2api")
+  assert.equal((await read(plugin, targetLogin)).windows?.[0]?.balance, 4)
+  for (const login of [otherLogin, otherPathLogin]) assert.equal((await read(plugin, login)).balance, "$9.00")
+  assert.deepEqual(adminCalls.map((url) => url.split("?")[0]), [base + listPath, base + path])
+  assert.deepEqual(ordinaryCalls, [otherLogin, otherPathLogin].map((login) => [login.metadata.baseURL + "/v1/usage", "Bearer " + account.key]))
+  assert.equal((await plugin.auth.loader(async () => targetLogin)).apiKey, account.key)
+})

@@ -445,10 +445,11 @@ Magpie 统计口径参考：<https://github.com/yetone/magpie/blob/main/docs/ref
 
 3. 在 Magpie **设置 → 隐私**开启**订阅账号**。在该站点使用普通 Sub2API API key 登录，然后在 **用量 → 概览**刷新站点卡，选择显示余量。每个账号按名称和 `#ID` 区分，可对照 Sub2API 后台检查 5 小时、7 天、重置时间、积分和重置卡。名称中的常见邮箱和中国大陆手机号会打码。读取失败的账号会显示自己的状态。
 
+- 使用默认的池化 `sub2api` provider 时，可把 `url` 和 `adminUsage` 配置在插件选项顶层。额度查询仅用于地址与此 `url` 一致的登录，沿用已有的 provider ID 和 API key。
 - Magpie 为每个已保存的登录生成一张原生用量卡。该卡内按 Codex 账号列出额度窗口，趋势随成功读取的样本积累。独立的账号折叠卡需要 Magpie 支持由一个登录返回多张用量卡。
 - 受限密钥仅作为 `x-api-key` 发送到配置站点的 `GET /api/v1/admin/accounts` 和 `GET /api/v1/admin/openai/accounts/{id}/quota`。生产站点使用可信的 HTTPS 地址，支持部署前缀。模型发现和推理使用普通 API key。
 - 这些窗口用于查看额度。Sub2API 负责选择上游账号、使用重置卡及消费积分。整窗估算需要逐账号的请求归属数据。
-- 保留 `adminUsage.accountId` 可只查指定账号，并可设置 `label`。该模式仅需要 `openai.quota.read`。普通站点和池化 `sub2api` provider 通过 `/v1/usage` 读取 key 的额度。
+- 保留 `adminUsage.accountId` 可只查指定账号，并可设置 `label`。该模式仅需要 `openai.quota.read`。其他登录通过 `/v1/usage` 读取 key 的额度。
 - HTTP 401 时检查受限密钥和来源 IP。账号列表返回 403 时检查 `accounts.read`，单账号配额返回 403 时检查 `openai.quota.read`。两项权限都要覆盖目标分组。HTTP 404 时检查部署路径及 Sub2API 版本。
 
 ## 开发与验证

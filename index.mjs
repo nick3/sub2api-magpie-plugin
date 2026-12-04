@@ -1650,15 +1650,18 @@ function hooks(client, id, site, options) {
     if (operation === "usage") cacheSet(authStates, scope, { error, expired: true })
   })
   const settings = pluginSettings(options, site)
+  const { defaultURL } = settings
+  const quotaSite = site ?? (defaultURL !== undefined && Object.hasOwn(options, "adminUsage")
+    ? { base: root(defaultURL), adminUsage: options.adminUsage }
+    : undefined)
   const queryFor = (auth) => querySettings({ query: settings.query }, auth?.metadata)
   const modelsFor = (auth) => validatePrices(modelSettings(settings.models, auth?.metadata))
-  const adminQuota = siteQuotaReader(site, settings.query, diagnostics(options, site))
+  const adminQuota = siteQuotaReader(quotaSite, settings.query, diagnostics(options, site))
   const reportFor = (auth) => diagnostics(options, site, auth?.metadata)
   // Validate even overridden layers, so invalid config cannot silently drop a header.
   const headersOf = (auth) => mergedHeaders(settings.headers, auth?.metadata?.headers)
   const routingFor = (auth) => routingOf(settings.routing, auth?.metadata)
   const protocolHeadersFor = (auth) => protocolHeadersOf({ protocolHeaders: settings.protocolHeaders }, auth?.metadata)
-  const { defaultURL } = settings
   const baseOf = (auth) => {
     const base = site?.base ?? root(auth?.metadata?.baseURL ?? auth?.metadata?.baseUrl ?? defaultURL)
     if (!base) return ""
@@ -1749,7 +1752,7 @@ function hooks(client, id, site, options) {
         if (!base) return { error: "该密钥没有保存 Sub2API 地址，请重新登录" }
         await named(client, id, auth, base)
         user = label(auth, base)
-        if (adminQuota) return { user, signIn: "kept", ...await adminQuota() }
+        if (adminQuota && base === quotaSite.base) return { user, signIn: "kept", ...await adminQuota() }
         const result = await query(base, "/v1/usage", auth.key, headersOf(auth), queryFor(auth), reportFor(auth), "usage")
         return { user, ...fromUsage(result) }
       } catch (error) {

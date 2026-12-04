@@ -159,10 +159,11 @@ One `sites[]` entry can show all Codex accounts within a restricted key's scope.
 
 3. Turn on **Subscription accounts** under **Settings → Privacy** in Magpie. Sign in to the site with its ordinary Sub2API API key and refresh its card under **Usage → Overview**. Select the remaining-quota view. Compare each account's windows, reset times, credits, and reset cards with Sub2API using the account name and `#ID`. Common email formats and mainland Chinese mobile numbers in names are masked. A failed reading shows a status beside that account's name.
 
+- For the default pooled `sub2api` provider, set `url` and `adminUsage` at the top level of the plugin options. Quota monitoring applies to sign-ins matching that URL and reuses their provider ID and API keys.
 - Magpie provides one native usage card per saved sign-in. The card lists quota windows by Codex account and builds trends from successful readings. Separate collapsible account cards need host support for multiple quota cards per sign-in.
 - The plugin sends the restricted `x-api-key` only to `GET /api/v1/admin/accounts` and `GET /api/v1/admin/openai/accounts/{id}/quota` at the configured site, including its deployment prefix. Use a trusted HTTPS address in production. Model discovery and inference use the ordinary API key.
 - These are display-only quota windows. Sub2API chooses the upstream account and manages reset cards and credit spending. Whole-window capacity estimates require usage attributed to each account.
-- Keep `adminUsage.accountId` and the optional `label` for single-account mode, which requires only `openai.quota.read`. Sites without `adminUsage` and the pooled `sub2api` provider use `/v1/usage` for API key quotas.
+- Keep `adminUsage.accountId` and the optional `label` for single-account mode, which requires only `openai.quota.read`. Other sign-ins use `/v1/usage` for API key quotas.
 - For HTTP 401, check the restricted key and allowed source IPs. For a 403 on the account list, check `accounts.read`. For a 403 on an individual quota, check `openai.quota.read`. Both permissions must cover the target groups. For a 404, check the deployment prefix and Sub2API version.
 
 ## Protocol Selection and Custom Base Paths
