@@ -1094,34 +1094,46 @@ async function responseBytes(res, limit, signal) {
   }
 }
 
+function querySignal(timeout, deadline) {
+  if (deadline?.aborted) return { signal: deadline }
+  const timer = AbortSignal.timeout(timeout)
+  if (!deadline) return { signal: timer }
+  const controller = new AbortController()
+  const abort = ({ target }) => controller.abort(target.reason)
+  const sources = [deadline, timer]
+  for (const source of sources) source.addEventListener("abort", abort, { once: true })
+  return { signal: controller.signal, cleanup: () => {
+    for (const source of sources) source.removeEventListener("abort", abort)
+  } }
+}
+
 async function getJSON(url, headers, settings, timeout = settings.timeoutMs, deadline) {
-  const timeoutSignal = AbortSignal.timeout(timeout)
-  const signal = deadline ? AbortSignal.any([timeoutSignal, deadline]) : timeoutSignal
-  let res
+  const { signal, cleanup } = querySignal(timeout, deadline)
   try {
-    signal.throwIfAborted()
-    res = await fetch(url, {
-      headers,
-      signal,
-      redirect: "error",
-    })
-  } catch (error) {
-    // A failed connection and a deadline are different problems: tell them apart.
-    if (signal.aborted || error?.name === "TimeoutError" || error?.name === "AbortError") {
-      throw queryError("Sub2API 接口请求超时，请检查网络或增大 query.timeoutMs", undefined, "timeout")
+    let res
+    try {
+      signal.throwIfAborted()
+      res = await fetch(url, { headers, signal, redirect: "error" })
+    } catch (error) {
+      // A failed connection and a deadline are different problems: tell them apart.
+      if (signal.aborted || error?.name === "TimeoutError" || error?.name === "AbortError") {
+        throw queryError("Sub2API 接口请求超时，请检查网络或增大 query.timeoutMs", undefined, "timeout")
+      }
+      throw queryError("无法连接 Sub2API 接口，请检查站点地址、代理与网络", undefined, "network")
     }
-    throw queryError("无法连接 Sub2API 接口，请检查站点地址、代理与网络", undefined, "network")
-  }
-  if (!res.ok) {
-    void res.body?.cancel().catch(() => {})
-    // Never echo a gateway response: it may contain reflected credentials.
-    throw queryError(`Sub2API 接口返回 HTTP ${res.status}`, res.status, "http")
-  }
-  const bytes = await responseBytes(res, settings.maxResponseBytes, signal)
-  try {
-    return JSON.parse(bytes.toString("utf8"))
-  } catch {
-    throw queryError("Sub2API 接口响应不是 JSON", res.status, "json")
+    if (!res.ok) {
+      void res.body?.cancel().catch(() => {})
+      // Never echo a gateway response: it may contain reflected credentials.
+      throw queryError(`Sub2API 接口返回 HTTP ${res.status}`, res.status, "http")
+    }
+    const bytes = await responseBytes(res, settings.maxResponseBytes, signal)
+    try {
+      return JSON.parse(bytes.toString("utf8"))
+    } catch {
+      throw queryError("Sub2API 接口响应不是 JSON", res.status, "json")
+    }
+  } finally {
+    cleanup?.()
   }
 }
 
@@ -1508,7 +1520,7 @@ function adminAccountName(accountId, name) {
 
 const adminQuotaPath = (accountId) => `/openai/accounts/${accountId}/quota`
 
-async function readCodexAccounts(getAdmin) {
+async function readCodexAccounts(getAdmin, resumeAccountId) {
   const deadline = AbortSignal.timeout(ADMIN_BATCH_TIMEOUT)
   let accounts
   try {
@@ -1518,11 +1530,14 @@ async function readCodexAccounts(getAdmin) {
     throw queryError(adminQuotaError(error, true), status, "discovery")
   }
   if (!accounts.length) throw queryError("受限密钥的范围内没有可读取的 Codex 账号", undefined, "discovery")
+  const start = Math.max(0, accounts.findIndex(([id]) => id >= (resumeAccountId ?? 0)))
   const rows = new Array(accounts.length)
   let next = 0
+  let interrupted = accounts.length
   const readAccount = async () => {
-    while (next < accounts.length) {
-      const index = next++
+    while (next < accounts.length && !deadline.aborted) {
+      const offset = next++
+      const index = (start + offset) % accounts.length
       const [accountId, name] = accounts[index]
       const pool = adminAccountName(accountId, name)
       try {
@@ -1535,12 +1550,19 @@ async function readCodexAccounts(getAdmin) {
           })
         }
       } catch (error) {
+        if (deadline.aborted) interrupted = Math.min(interrupted, offset)
         rows[index] = [{ pool, name: "Status", display: adminQuotaError(error), aside: true }]
       }
     }
   }
   await Promise.all(Array.from({ length: Math.min(ADMIN_QUOTA_CONCURRENCY, accounts.length) }, readAccount))
-  return { windows: rows.flat() }
+  const unfinished = Math.min(next, interrupted)
+  const advance = unfinished || (next > 0 && next < accounts.length ? next : 1)
+  const nextAccountId = deadline.aborted ? accounts[(start + advance) % accounts.length][0] : undefined
+  const windows = accounts.flatMap(([accountId, name], index) => rows[index] ?? [{
+    pool: adminAccountName(accountId, name), name: "Status", display: "Codex 配额等待下一轮刷新", aside: true,
+  }])
+  return { windows, nextAccountId }
 }
 
 function siteQuotaReader(site, settings, report) {
@@ -1552,12 +1574,13 @@ function siteQuotaReader(site, settings, report) {
   endpoint.pathname = endpoint.pathname.replace(/\/+$/, "") + "/api/v1/admin"
   const headers = { accept: "application/json", "x-api-key": key }
   const getAdmin = (route, deadline) => getJSON(endpoint.href + route, headers, settings, settings.timeoutMs, deadline)
-  let cached, expires = 0
+  let cached, resumeAccountId, expires = 0
   return () => {
     if (cached && expires > Date.now()) return cached
     expires = Infinity
-    cached = (accountId ? getAdmin(adminQuotaPath(accountId)).then(fromAdminQuota) : readCodexAccounts(getAdmin))
-      .then((quota) => {
+    cached = (accountId ? getAdmin(adminQuotaPath(accountId)).then(fromAdminQuota) : readCodexAccounts(getAdmin, resumeAccountId))
+      .then(({ nextAccountId, ...quota }) => {
+        resumeAccountId = nextAccountId
         expires = Date.now() + settings.usageTtlMs
         report("query.complete", { operation: "adminUsage" })
         return { plan, ...quota }

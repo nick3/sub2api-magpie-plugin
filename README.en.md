@@ -139,6 +139,8 @@ The inherited compatibility target is Sub2API >= 0.2.14. No live site or server-
 
 One `sites[]` entry can show all Codex accounts within a restricted key's scope. The plugin discovers `openai` / `oauth` accounts across all pages and reads each account's quota. Sub2API enforces the key's group, platform, and account type rules.
 
+Account discovery and quota reads share a 17-second deadline. When the deadline is reached, the result identifies accounts whose quotas were unavailable, and the next refresh gives unfinished accounts priority.
+
 1. Under **System settings → Security** in Sub2API, create a restricted admin key. Select `accounts.read` and `openai.quota.read` in the same resource rule and choose the target groups, the `openai` platform, and the `oauth` type. Enable all groups if you also want to cover future groups. Include ungrouped accounts explicitly if needed. See the [Sub2API admin key documentation](https://github.com/Wei-Shaw/sub2api/blob/main/docs/admin-api-keys.md).
 2. Set `SUB2API_CODEX_QUOTA_KEY` in the running Magpie process's environment and add `adminUsage` to the existing site configuration. Remove `accountId` and `label` from an existing single-account configuration to enable discovery. You can use `adminUsage.apiKey` in place of `apiKeyEnv`. Anyone with access to the plugin options can read an inline key.
 

@@ -361,6 +361,66 @@ test("auto-discovery bounds quota requests and retains useful readings when indi
   assert.doesNotMatch(JSON.stringify(quota), /do-not-project|adm_sc_|example\.com|19900002213/)
 })
 
+test("a quota batch that runs out of time starts the next batch with unfinished accounts", async (context) => {
+  const ids = Array.from({ length: 12 }, (_, index) => index + 1)
+  const timeout = AbortSignal.timeout.bind(AbortSignal)
+  const batches = []
+  let deadline
+  context.mock.method(AbortSignal, "timeout", (ms) => {
+    if (ms !== 17_000) return timeout(ms)
+    deadline = new AbortController()
+    batches.push([])
+    return deadline.signal
+  })
+  context.mock.method(globalThis, "fetch", async (input, { signal }) => {
+    const { pathname } = new URL(input)
+    if (pathname === "/prefix" + listPath) return pageOf(1, 1, ids.map((id) => openAIAccount(id)))
+    const id = Number(pathname.split("/").at(-2))
+    const requested = batches.at(-1)
+    requested.push(id)
+    if (requested.length > 8) {
+      if (requested.length === ids.length) deadline.abort(new DOMException("Batch timed out", "TimeoutError"))
+      if (!signal.aborted) await new Promise((resolve) => signal.addEventListener("abort", resolve, { once: true }))
+      signal.throwIfAborted()
+    }
+    return response({ credits: { balance: String(id) } })
+  })
+  const plugin = await makeSite(autoTarget, {}, { query: { usageTtlMs: 0 } })
+  const first = await read(plugin)
+  assert.equal(first.windows.find(({ pool }) => pool === "#12")?.name, "Status")
+  const second = await read(plugin)
+  assert.equal(second.windows.find(({ pool }) => pool === "#12")?.balance, 12)
+  assert.deepEqual(batches[1].slice(0, 4), [9, 10, 11, 12])
+  assert.deepEqual(second.windows.map(({ pool }) => pool), ids.map((id) => `#${id}`))
+})
+
+test("auto-discovery respects request timeouts without AbortSignal.any", async (context) => {
+  const any = Object.getOwnPropertyDescriptor(AbortSignal, "any")
+  if (any) {
+    delete AbortSignal.any
+    context.after(() => Object.defineProperty(AbortSignal, "any", any))
+  }
+  const timeout = AbortSignal.timeout.bind(AbortSignal)
+  let requestTimer
+  context.mock.method(AbortSignal, "timeout", (ms) => {
+    if (ms !== 1234) return timeout(ms)
+    requestTimer = new AbortController()
+    return requestTimer.signal
+  })
+  context.mock.method(globalThis, "fetch", async (input, { signal }) => {
+    const { pathname } = new URL(input)
+    if (pathname === "/prefix" + listPath) return pageOf(1, 1, [openAIAccount(42), openAIAccount(43)])
+    if (pathname === "/prefix" + quotaPath(42)) return response({ credits: { balance: "42" } })
+    requestTimer.abort(new DOMException("Request timed out", "TimeoutError"))
+    signal.throwIfAborted()
+    assert.fail("the request timeout did not abort fetch")
+  })
+  const quota = await read(await makeSite(autoTarget, {}, { query: { timeoutMs: 1234 } }))
+  assert.equal(quota.error, undefined)
+  assert.equal(quota.windows.find(({ pool }) => pool === "#42")?.balance, 42)
+  assert.match(quota.windows.find(({ pool }) => pool === "#43")?.display ?? "", /超时/)
+})
+
 test("auto-discovery requires accounts.read before querying quotas and re-discovers changes after the TTL", async (context) => {
   let now = 1710000000000
   context.mock.method(Date, "now", () => now)

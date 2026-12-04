@@ -425,6 +425,8 @@ Magpie 统计口径参考：<https://github.com/yetone/magpie/blob/main/docs/ref
 
 一个 `sites[]` 条目即可查看受限密钥授权范围内的全部 Codex 账号。插件分页发现 `openai` / `oauth` 账号，再逐个读取额度。账号分组、类型和平台范围由 Sub2API 的密钥规则决定。
 
+一次自动发现与额度读取共用 17 秒。达到时限时，当前结果会标明未读取的账号，下一轮刷新会优先读取上轮未完成的账号。
+
 1. 在 Sub2API 的 **系统设置 → 安全** 创建受限管理员密钥。在同一资源规则中勾选 `accounts.read` 和 `openai.quota.read`，选择要监控的分组、`openai` 平台和 `oauth` 类型。若要覆盖今后新建的分组，可启用所有分组。未分组账号需要单独勾选。参见 [Sub2API 管理员密钥文档](https://github.com/Wei-Shaw/sub2api/blob/main/docs/admin-api-keys.md)。
 2. 在运行 Magpie 的进程里设置环境变量 `SUB2API_CODEX_QUOTA_KEY`，再把 `adminUsage` 加到已有的站点配置。旧配置移除 `accountId` 和 `label` 即可切换到自动发现。也支持用 `adminUsage.apiKey` 代替 `apiKeyEnv`，直接填写的密钥对拥有插件选项读取权限的人可见。
 
